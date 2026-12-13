@@ -486,6 +486,9 @@ jobs:
 
               set_option CONFIG_KSU y
 
+              # Disable SUSFS
+              set_option CONFIG_KSU_SUSFS n
+
               if [ "$ADD_KPROBES_CONFIG" = "true" ]; then
 
                   echo "========================================"
