@@ -411,7 +411,6 @@ jobs:
 
           exec > >(tee "$GITHUB_WORKSPACE/diagnostics/build.log") 2>&1
 
-          trap 'echo "::error::Build failed at line $LINENO ($BASH_COMMAND)"' ERR
 
           export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang/bin:$PATH"
 
@@ -488,8 +487,64 @@ jobs:
 
           echo "Starting compilation"
 
-          make "${MAKE_ARGS[@]}"
+          set +e
 
+          make "${MAKE_ARGS[@]}" \
+              2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/compile.log"
+
+          BUILD_RESULT=${PIPESTATUS[0]}
+
+          set -e
+
+          if [ "$BUILD_RESULT" -ne 0 ]; then
+
+              LOG="$GITHUB_WORKSPACE/diagnostics/compile.log"
+
+              echo "========================================"
+              echo "COMPILATION FAILED"
+              echo "========================================"
+
+              python3 - "$LOG" <<'PY'
+          import sys
+          import re
+          from pathlib import Path
+
+          lines = Path(sys.argv[1]).read_text(
+              errors="replace"
+          ).splitlines()
+
+          pattern = re.compile(
+              r"fatal error:|error:|undefined reference|"
+              r"undefined symbol|No rule to make target|"
+              r"No such file or directory|command not found|"
+              r"unrecognized command|unknown argument|"
+              r"Segmentation fault|Killed",
+              re.IGNORECASE
+          )
+
+          errors = [
+              line for line in lines
+              if pattern.search(line)
+              and "Broken pipe" not in line
+          ]
+
+          if not errors:
+              errors = [
+                  line for line in lines
+                  if "***" in line
+              ]
+
+          for index, error in enumerate(errors[:10], 1):
+              error = error.replace("%", "%25")
+              print(f"::error title=Compilation error {index}::{error}")
+
+          PY
+
+              exit "$BUILD_RESULT"
+
+          fi
+
+          echo "Kernel compilation successful"
           IMAGE="out/arch/$KERNEL_ARCH/boot/$KERNEL_IMAGE_NAME"
 
           if [ ! -s "$IMAGE" ]; then
