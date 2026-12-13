@@ -43,15 +43,24 @@ jobs:
         shell: bash
 
     steps:
+
+      # ==========================================
+      # Checkout
+      # ==========================================
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      # ==========================================
+      # Prepare environment
+      # ==========================================
 
       - name: Prepare environment
         run: |
           set -euo pipefail
 
           if [ ! -f config-ksun.env ]; then
-              echo "::error::config-ksun.env missing"
+              echo "::error::config-ksun.env not found"
               exit 1
           fi
 
@@ -60,6 +69,7 @@ jobs:
               -e '/^[[:space:]]*$/d' \
               -e '/^ENABLE_KERNELSU=/d' \
               -e '/^BUILD_BOOT_IMG=/d' \
+              -e '/^OLD_ANDROID_SUPPORT=/d' \
               config-ksun.env >> "$GITHUB_ENV"
 
           echo "ENABLE_KERNELSU=${{ inputs.enable_kernelsu }}" >> "$GITHUB_ENV"
@@ -70,17 +80,49 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
           mkdir -p "$GITHUB_WORKSPACE/diagnostics"
 
+      # ==========================================
+      # Configuration
+      # ==========================================
+
       - name: Show configuration
         run: |
+          set -eo pipefail
+
+          echo "========================================"
+          echo "       REDMI NOTE 9 KERNEL BUILDER"
           echo "========================================"
           echo "Device: $DEVICE"
-          echo "Kernel: $KERNEL_SOURCE"
-          echo "Branch: $KERNEL_SOURCE_BRANCH"
+          echo "Kernel source: $KERNEL_SOURCE"
+          echo "Kernel branch: $KERNEL_SOURCE_BRANCH"
           echo "Architecture: $KERNEL_ARCH"
+          echo "Kernel image: $KERNEL_IMAGE_NAME"
           echo "KernelSU: $ENABLE_KERNELSU"
-          echo "Boot image: $BUILD_BOOT_IMG"
+          echo "KernelSU branch: $KERNELSU_TAG"
+          echo "Kprobes: $ADD_KPROBES_CONFIG"
           echo "CCache: $ENABLE_CCACHE"
+          echo "Boot image: $BUILD_BOOT_IMG"
+          echo "WiFi fix: $FIX_WIFI_SPEED"
+          echo "Android 11: $OLD_ANDROID_SUPPORT"
           echo "========================================"
+
+          if [ "$DEVICE" != "merlin" ]; then
+              echo "::error::Unsupported device"
+              exit 1
+          fi
+
+          if [ "$KERNEL_ARCH" != "arm64" ]; then
+              echo "::error::Unsupported architecture"
+              exit 1
+          fi
+
+          if [ "$USE_CLANG" != "true" ]; then
+              echo "::error::This workflow requires Clang"
+              exit 1
+          fi
+
+      # ==========================================
+      # Dependencies
+      # ==========================================
 
       - name: Install dependencies
         run: |
@@ -120,15 +162,29 @@ jobs:
               gcc-aarch64-linux-gnu \
               gcc-arm-linux-gnueabi
 
+          echo "========================================"
+          echo "Dependencies installed"
+          echo "========================================"
+
+          echo "CPU threads: $(nproc)"
+
           free -h
           df -h
+
+      # ==========================================
+      # CCache
+      # ==========================================
 
       - name: Setup ccache
         if: env.ENABLE_CCACHE == 'true'
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: merlin-shockwave-${{ env.KERNEL_ARCH }}
+          key: merlin-shockwave-kprobes-${{ env.KERNEL_ARCH }}
           max-size: 2G
+
+      # ==========================================
+      # Download Neutron Clang
+      # ==========================================
 
       - name: Download Clang
         run: |
@@ -143,8 +199,11 @@ jobs:
           curl -fL \
               --retry 5 \
               --retry-delay 5 \
+              --connect-timeout 30 \
               -o clang.tar.zst \
               "$CLANG_SOURCE"
+
+          test -s clang.tar.zst
 
           tar --zstd -xf clang.tar.zst -C clang
 
@@ -153,8 +212,13 @@ jobs:
               CLANG_BIN=$(find clang -path '*/bin/clang' -print -quit)
 
               if [ -z "$CLANG_BIN" ]; then
-                  echo "::error::Clang binary missing"
+
+                  echo "::error::Clang binary not found"
+
+                  ls -lah clang
+
                   exit 1
+
               fi
 
               CLANG_ROOT=$(dirname "$(dirname "$CLANG_BIN")")
@@ -169,28 +233,49 @@ jobs:
 
           clang/bin/clang --version
 
+          echo "Clang downloaded successfully"
+
+      # ==========================================
+      # Verify compiler
+      # ==========================================
+
       - name: Verify compiler
         run: |
           set -euo pipefail
 
-          which clang
-          which ld.lld
+          echo "========================================"
+          echo "Compiler verification"
+          echo "========================================"
+
+          command -v clang
+          command -v ld.lld
 
           clang --version
           ld.lld --version
           llvm-ar --version
           llvm-nm --version
           llvm-objcopy --version
+          llvm-objdump --version
+          llvm-readelf --version
           llvm-strip --version
+
+          command -v aarch64-linux-gnu-as
+          command -v arm-linux-gnueabi-as
 
           clang --version \
               > "$GITHUB_WORKSPACE/diagnostics/compiler.txt"
+
+      # ==========================================
+      # Download kernel source
+      # ==========================================
 
       - name: Download kernel source
         run: |
           set -euo pipefail
 
           cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          echo "Downloading kernel source"
 
           git clone \
               --recursive \
@@ -201,6 +286,10 @@ jobs:
 
           cd android-kernel
 
+          echo "========================================"
+          echo "Kernel source information"
+          echo "========================================"
+
           git log -1 --oneline
 
           git rev-parse HEAD \
@@ -210,7 +299,7 @@ jobs:
 
           if [ ! -f "$DEFCONFIG" ]; then
 
-              echo "::error::Defconfig missing"
+              echo "::error::Defconfig not found"
 
               ls -lah "arch/$KERNEL_ARCH/configs"
 
@@ -220,6 +309,20 @@ jobs:
 
           cp "$DEFCONFIG" \
               "$GITHUB_WORKSPACE/diagnostics/original-defconfig"
+
+          VERSION=$(awk '$1 == "VERSION" {print $3; exit}' Makefile)
+          PATCHLEVEL=$(awk '$1 == "PATCHLEVEL" {print $3; exit}' Makefile)
+          SUBLEVEL=$(awk '$1 == "SUBLEVEL" {print $3; exit}' Makefile)
+
+          KERNEL_VERSION="$VERSION.$PATCHLEVEL.$SUBLEVEL"
+
+          echo "Kernel version: $KERNEL_VERSION"
+
+          echo "KERNEL_VERSION=$KERNEL_VERSION" >> "$GITHUB_ENV"
+
+      # ==========================================
+      # Download AOSP mkbootimg
+      # ==========================================
 
       - name: Download mkbootimg tools
         if: env.BUILD_BOOT_IMG == 'true'
@@ -237,6 +340,12 @@ jobs:
           test -f tools/mkbootimg.py
           test -f tools/unpack_bootimg.py
 
+          echo "AOSP boot tools downloaded"
+
+      # ==========================================
+      # Original MIUI boot.img
+      # ==========================================
+
       - name: Download original MIUI boot image
         if: env.BUILD_BOOT_IMG == 'true'
         run: |
@@ -244,24 +353,40 @@ jobs:
 
           cd "$GITHUB_WORKSPACE/kernel_workspace"
 
+          echo "Downloading MIUI V12.5.4.0.RJOMIXM"
+
           curl -fL \
               --retry 5 \
               --retry-delay 5 \
+              --connect-timeout 30 \
               -o boot-source.img \
               "$SOURCE_BOOT_IMAGE"
+
+          test -s boot-source.img
+
+          echo "Checking original boot.img SHA256"
 
           echo "8e7f156aa71a588d9d51ba030c9040f45590d05257541e08bc7dca53559dc557  boot-source.img" | sha256sum -c -
 
           SIZE=$(stat -c%s boot-source.img)
 
           if [ "$SIZE" -ne 67108864 ]; then
-              echo "::error::Unexpected boot image size"
+
+              echo "::error::Unexpected original boot image size"
+
               exit 1
+
           fi
 
-          echo "Original MIUI boot.img verified"
+          echo "Original boot.img verified"
+
+          ls -lh boot-source.img
 
           echo "HAVE_SOURCE_BOOT_IMAGE=true" >> "$GITHUB_ENV"
+
+      # ==========================================
+      # KernelSU-Next
+      # ==========================================
 
       - name: Setup KernelSU-Next
         if: env.ENABLE_KERNELSU == 'true'
@@ -270,14 +395,60 @@ jobs:
 
           cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
 
+          echo "========================================"
+          echo "Installing KernelSU-Next"
+          echo "========================================"
+
           curl -fL \
-              --retry 3 \
+              --retry 5 \
+              --retry-delay 3 \
               "$KERNELSU_SETUP_SOURCE" \
               -o "$RUNNER_TEMP/setup-ksu.sh"
 
+          test -s "$RUNNER_TEMP/setup-ksu.sh"
+
           bash "$RUNNER_TEMP/setup-ksu.sh" "$KERNELSU_TAG"
 
-          echo "KernelSU setup completed"
+          if [ ! -f drivers/kernelsu/Kbuild ]; then
+
+              echo "::error::KernelSU-Next Kbuild missing"
+
+              exit 1
+
+          fi
+
+          if [ ! -f drivers/kernelsu/Kconfig ]; then
+
+              echo "::error::KernelSU-Next Kconfig missing"
+
+              exit 1
+
+          fi
+
+          echo "Checking available KernelSU hooks"
+
+          grep -nE \
+              'KSU_KPROBES_HOOK|KSU_MANUAL_HOOK' \
+              drivers/kernelsu/Kconfig || true
+
+          if [ "$ADD_KPROBES_CONFIG" = "true" ]; then
+
+              if ! grep -q 'config KSU_KPROBES_HOOK' \
+                  drivers/kernelsu/Kconfig; then
+
+                  echo "::error::KernelSU Kprobes hook unavailable"
+
+                  exit 1
+
+              fi
+
+          fi
+
+          echo "KernelSU-Next installed successfully"
+
+      # ==========================================
+      # Kernel configuration
+      # ==========================================
 
       - name: Configure kernel
         run: |
@@ -297,8 +468,19 @@ jobs:
                   -e "/^# ${option} is not set/d" \
                   "$DEFCONFIG"
 
-              echo "${option}=${value}" >> "$DEFCONFIG"
+              if [ "$value" = "n" ]; then
+                  echo "# ${option} is not set" >> "$DEFCONFIG"
+              else
+                  echo "${option}=${value}" >> "$DEFCONFIG"
+              fi
+
+              echo "$option=$value"
+
           }
+
+          echo "========================================"
+          echo "Preparing kernel configuration"
+          echo "========================================"
 
           if [ "$ENABLE_KERNELSU" = "true" ]; then
 
@@ -306,23 +488,41 @@ jobs:
 
               if [ "$ADD_KPROBES_CONFIG" = "true" ]; then
 
+                  echo "========================================"
+                  echo "Enabling KernelSU-Next Kprobes"
+                  echo "========================================"
+
                   set_option CONFIG_MODULES y
+                  set_option CONFIG_KALLSYMS y
+
                   set_option CONFIG_KPROBES y
+
+                  set_option CONFIG_FTRACE y
+                  set_option CONFIG_FTRACE_SYSCALLS y
                   set_option CONFIG_KPROBE_EVENTS y
 
-              fi
+                  set_option CONFIG_KSU_MANUAL_HOOK n
+                  set_option CONFIG_KSU_KPROBES_HOOK y
 
-              if [ "$KSU_HOOKS_PATCH" = "true" ]; then
-
-                  git apply \
-                      "$GITHUB_WORKSPACE/patches/KSU_HOOKS_PATCH.patch"
+                  echo "Kprobes configuration completed"
 
               fi
 
-              if [ "$KSU_REVERT" = "true" ]; then
+              if [ "${KSU_HOOKS_PATCH:-false}" = "true" ]; then
 
-                  git apply \
-                      "$GITHUB_WORKSPACE/patches/KSU_REVERT.patch"
+                  PATCH="$GITHUB_WORKSPACE/patches/KSU_HOOKS_PATCH.patch"
+
+                  git apply --check "$PATCH"
+                  git apply "$PATCH"
+
+              fi
+
+              if [ "${KSU_REVERT:-false}" = "true" ]; then
+
+                  PATCH="$GITHUB_WORKSPACE/patches/KSU_REVERT.patch"
+
+                  git apply --check "$PATCH"
+                  git apply "$PATCH"
 
               fi
 
@@ -331,6 +531,8 @@ jobs:
               set_option CONFIG_KSU n
 
           fi
+
+          # LTO configuration
 
           if [ "${DISABLE_LTO:-false}" = "true" ]; then
 
@@ -341,11 +543,15 @@ jobs:
 
           fi
 
+          # Compiler warnings
+
           if [ "${DISABLE_CC_WERROR:-false}" = "true" ]; then
 
               set_option CONFIG_CC_WERROR n
 
           fi
+
+          # OverlayFS
 
           if [ "${ADD_OVERLAYFS_CONFIG:-false}" = "true" ]; then
 
@@ -355,25 +561,54 @@ jobs:
 
           fi
 
+          # Android 11 compatibility
+
           if [ "$OLD_ANDROID_SUPPORT" = "true" ]; then
+
+              echo "Applying Android 11 compatibility patch"
 
               PATCH="$GITHUB_WORKSPACE/patches/OLD_ANDROID_SUPPORT.patch"
 
               if [ ! -f "$PATCH" ]; then
+
                   echo "::error::Android 11 patch missing"
+
                   exit 1
+
               fi
 
-              git apply --check "$PATCH"
-              git apply "$PATCH"
+              if git apply --check "$PATCH"; then
+
+                  git apply "$PATCH"
+
+              elif git apply --reverse --check "$PATCH"; then
+
+                  echo "Android 11 patch already applied"
+
+              else
+
+                  echo "::error::Android 11 patch is incompatible"
+
+                  exit 1
+
+              fi
 
               set_option CONFIG_MMC_CRYPTO_LEGACY y
 
           fi
 
-          echo "Kernel configuration completed"
+          cp "$DEFCONFIG" \
+              "$GITHUB_WORKSPACE/diagnostics/modified-defconfig"
+
+          echo "========================================"
+          echo "Configuration changes"
+          echo "========================================"
 
           git diff -- "$DEFCONFIG"
+
+      # ==========================================
+      # Wi-Fi fix
+      # ==========================================
 
       - name: Apply WiFi fix
         if: env.FIX_WIFI_SPEED == 'true'
@@ -383,6 +618,8 @@ jobs:
           cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
 
           MTK_DIR="drivers/misc/mediatek"
+
+          echo "Downloading connectivity driver"
 
           git clone \
               --depth=1 \
@@ -399,7 +636,11 @@ jobs:
           mv "$RUNNER_TEMP/connectivity-new" \
               "$MTK_DIR/connectivity"
 
-          echo "WiFi fix applied"
+          echo "WiFi fix applied successfully"
+
+      # ==========================================
+      # Kernel compilation
+      # ==========================================
 
       - name: Build kernel
         run: |
@@ -409,17 +650,20 @@ jobs:
 
           cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
 
-          exec > >(tee "$GITHUB_WORKSPACE/diagnostics/build.log") 2>&1
+          LOG="$GITHUB_WORKSPACE/diagnostics/build.log"
 
+          exec > >(tee "$LOG") 2>&1
 
           export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang/bin:$PATH"
 
           export KBUILD_BUILD_HOST=Github-Action
           export KBUILD_BUILD_USER="${GITHUB_ACTOR,,}"
 
-          if [[ -z "$KSU_EXPECTED_SIZE" || -z "$KSU_EXPECTED_HASH" ]]; then
+          if [[ -z "${KSU_EXPECTED_SIZE:-}" || -z "${KSU_EXPECTED_HASH:-}" ]]; then
+
               unset KSU_EXPECTED_SIZE
               unset KSU_EXPECTED_HASH
+
           fi
 
           JOBS=$(nproc)
@@ -439,9 +683,11 @@ jobs:
           echo "========================================"
           echo "Device: $DEVICE"
           echo "Architecture: $KERNEL_ARCH"
+          echo "Kernel version: $KERNEL_VERSION"
           echo "Compiler: $COMPILER"
           echo "Threads: $JOBS"
           echo "KernelSU: $ENABLE_KERNELSU"
+          echo "Kprobes: $ADD_KPROBES_CONFIG"
           echo "========================================"
 
           clang --version
@@ -458,34 +704,100 @@ jobs:
               "${EXTRA_ARGS[@]}"
           )
 
+          echo "========================================"
           echo "Generating defconfig"
+          echo "========================================"
 
           make "${MAKE_ARGS[@]}" "${DEVICE}_defconfig"
 
           if [ ! -s out/.config ]; then
+
               echo "::error::Kernel configuration missing"
+
               exit 1
+
           fi
 
           cp out/.config \
               "$GITHUB_WORKSPACE/diagnostics/kernel.config"
 
+          echo "========================================"
+          echo "Generated kernel configuration"
+          echo "========================================"
+
           grep -E \
-              'CONFIG_KSU=|CONFIG_KPROBES=|CONFIG_MMC_CRYPTO_LEGACY=|CONFIG_LTO=|CONFIG_MTK_PLATFORM=' \
+              'CONFIG_KSU|CONFIG_KPROBES|CONFIG_KRETPROBES|CONFIG_HAVE_SYSCALL_TRACEPOINTS|CONFIG_FTRACE_SYSCALLS|CONFIG_MMC_CRYPTO_LEGACY|CONFIG_MTK_PLATFORM' \
               out/.config || true
+
+          # KernelSU dependency verification
 
           if [ "$ENABLE_KERNELSU" = "true" ]; then
 
-              if ! grep -q '^CONFIG_KSU=y' out/.config; then
+              if ! grep -qx 'CONFIG_KSU=y' out/.config; then
 
-                  echo "::error::KernelSU configuration missing"
+                  echo "::error::CONFIG_KSU is disabled"
+
                   exit 1
+
+              fi
+
+              if [ "$ADD_KPROBES_CONFIG" = "true" ]; then
+
+                  echo "========================================"
+                  echo "Checking KernelSU-Next hooks"
+                  echo "========================================"
+
+                  MISSING=0
+
+                  for opt in \
+                      MODULES \
+                      KPROBES \
+                      KRETPROBES \
+                      HAVE_KPROBES \
+                      HAVE_KRETPROBES \
+                      HAVE_SYSCALL_TRACEPOINTS \
+                      KSU_KPROBES_HOOK
+                  do
+
+                      if grep -qx "CONFIG_${opt}=y" out/.config; then
+
+                          echo "OK: CONFIG_${opt}=y"
+
+                      else
+
+                          echo "::error::Missing CONFIG_${opt}=y"
+
+                          MISSING=1
+
+                      fi
+
+                  done
+
+                  if grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' out/.config; then
+
+                      echo "::error::Manual hook conflicts with Kprobes"
+
+                      MISSING=1
+
+                  fi
+
+                  if [ "$MISSING" -ne 0 ]; then
+
+                      echo "::error::KernelSU hook dependencies unavailable"
+
+                      exit 1
+
+                  fi
+
+                  echo "KernelSU-Next Kprobes configuration verified"
 
               fi
 
           fi
 
-          echo "Starting compilation"
+          echo "========================================"
+          echo "Starting kernel compilation"
+          echo "========================================"
 
           set +e
 
@@ -498,53 +810,14 @@ jobs:
 
           if [ "$BUILD_RESULT" -ne 0 ]; then
 
-              LOG="$GITHUB_WORKSPACE/diagnostics/compile.log"
-
               echo "========================================"
-              echo "COMPILATION FAILED"
+              echo "KERNEL COMPILATION FAILED"
               echo "========================================"
-
-              python3 - "$LOG" <<'PY'
-          import sys
-          import re
-          from pathlib import Path
-
-          lines = Path(sys.argv[1]).read_text(
-              errors="replace"
-          ).splitlines()
-
-          pattern = re.compile(
-              r"fatal error:|error:|undefined reference|"
-              r"undefined symbol|No rule to make target|"
-              r"No such file or directory|command not found|"
-              r"unrecognized command|unknown argument|"
-              r"Segmentation fault|Killed",
-              re.IGNORECASE
-          )
-
-          errors = [
-              line for line in lines
-              if pattern.search(line)
-              and "Broken pipe" not in line
-          ]
-
-          if not errors:
-              errors = [
-                  line for line in lines
-                  if "***" in line
-              ]
-
-          for index, error in enumerate(errors[:10], 1):
-              error = error.replace("%", "%25")
-              print(f"::error title=Compilation error {index}::{error}")
-
-          PY
 
               exit "$BUILD_RESULT"
 
           fi
 
-          echo "Kernel compilation successful"
           IMAGE="out/arch/$KERNEL_ARCH/boot/$KERNEL_IMAGE_NAME"
 
           if [ ! -s "$IMAGE" ]; then
@@ -557,17 +830,36 @@ jobs:
 
           fi
 
+          echo "========================================"
+          echo "Kernel image generated"
+          echo "========================================"
+
           ls -lh "$IMAGE"
 
           sha256sum "$IMAGE"
 
+          if [ -f out/include/config/kernel.release ]; then
+
+              cp out/include/config/kernel.release \
+                  "$GITHUB_WORKSPACE/diagnostics/kernel.release"
+
+              cat out/include/config/kernel.release
+
+          fi
+
           if [ "$ENABLE_CCACHE" = "true" ]; then
+
               ccache --show-stats
+
           fi
 
           echo "CHECK_FILE_IS_OK=true" >> "$GITHUB_ENV"
 
           echo "Kernel compilation successful"
+
+      # ==========================================
+      # Automatic error detection
+      # ==========================================
 
       - name: Show compilation errors
         if: failure()
@@ -575,8 +867,11 @@ jobs:
           LOG="$GITHUB_WORKSPACE/diagnostics/build.log"
 
           if [ ! -f "$LOG" ]; then
+
               echo "Build log unavailable"
+
               exit 0
+
           fi
 
           echo "========================================"
@@ -584,8 +879,57 @@ jobs:
           echo "========================================"
 
           grep -inE -m 20 -C 3 \
-              'error:|fatal:|undefined reference|undefined symbol|No rule to make target|No such file|not found|Killed|Segmentation fault|\*\*\*' \
+              'error:|fatal:|undefined reference|undefined symbol|No rule to make target|No such file|not found|Killed|Segmentation fault|\*\*\*|Stop\.' \
               "$LOG" || true
+
+          python3 - "$LOG" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          lines = Path(sys.argv[1]).read_text(
+              errors="replace"
+          ).splitlines()
+
+          pattern = re.compile(
+              r"fatal error:|error:|undefined reference|"
+              r"undefined symbol|No rule to make target|"
+              r"No such file or directory|command not found|"
+              r"unrecognized command|unknown argument|"
+              r"Segmentation fault|Killed|"
+              r"\*\*\*.*Stop\.|"
+              r"No hooks were defined",
+              re.IGNORECASE
+          )
+
+          errors = []
+
+          for line in lines:
+              if "Broken pipe" in line:
+                  continue
+
+              if line.startswith("::error"):
+                  continue
+
+              if pattern.search(line):
+                  if line not in errors:
+                      errors.append(line)
+
+          if not errors:
+              errors = [
+                  line for line in lines
+                  if "***" in line
+              ]
+
+          for index, error in enumerate(errors[:10], 1):
+              error = error.replace("%", "%25")
+              error = error.replace("\r", "%0D")
+              error = error.replace("\n", "%0A")
+
+              print(
+                  f"::error title=Compilation error {index}::{error}"
+              )
+          PY
 
           echo "========================================"
           echo "LAST 100 LINES"
@@ -593,9 +937,13 @@ jobs:
 
           tail -n 100 "$LOG"
 
+      # ==========================================
+      # Upload kernel
+      # ==========================================
+
       - name: Upload kernel image
         if: env.CHECK_FILE_IS_OK == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: kernel-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: kernel_workspace/android-kernel/out/arch/${{ env.KERNEL_ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }}
@@ -603,13 +951,19 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+      # ==========================================
+      # Build MIUI boot.img
+      # ==========================================
+
       - name: Make boot image
         if: env.HAVE_SOURCE_BOOT_IMAGE == 'true' && env.CHECK_FILE_IS_OK == 'true'
         working-directory: kernel_workspace
         run: |
           set -euo pipefail
 
-          echo "Unpacking original boot image"
+          echo "========================================"
+          echo "Unpacking original MIUI boot.img"
+          echo "========================================"
 
           python3 tools/unpack_bootimg.py \
               --boot_img boot-source.img \
@@ -625,7 +979,9 @@ jobs:
 
           test -s "$img"
 
-          echo "Rebuilding Android DT Table"
+          echo "========================================"
+          echo "Rebuilding Xiaomi DT Table"
+          echo "========================================"
 
           python3 - "$img" <<'PY'
           import struct
@@ -714,6 +1070,10 @@ jobs:
 
           kernel.write_bytes(custom_kernel)
 
+          Path("../diagnostics/custom.dtb").write_bytes(
+              custom_dtb
+          )
+
           print("Original DTB:", len(original_dtb))
           print("Custom DTB:", len(custom_dtb))
           print("DT Table:", len(header) + len(custom_dtb))
@@ -721,7 +1081,9 @@ jobs:
           print("DT Table successfully rebuilt")
           PY
 
+          echo "========================================"
           echo "Packing new boot.img"
+          echo "========================================"
 
           python3 tools/mkbootimg.py \
               "${args[@]}" \
@@ -732,22 +1094,28 @@ jobs:
           BOOT_SIZE=$(stat -c%s boot.img)
 
           if [ "$BOOT_SIZE" -gt 67108864 ]; then
+
               echo "::error::Boot image exceeds partition size"
+
               exit 1
+
           fi
 
+          echo "========================================"
           echo "Verifying generated boot.img"
+          echo "========================================"
 
           python3 tools/unpack_bootimg.py \
               --boot_img boot.img \
               --out verify
 
           cmp "$img" verify/kernel
-          cmp stock/ramdisk verify/ramdisk
-          cmp stock/dtb verify/dtb
-
           echo "Kernel verified"
+
+          cmp stock/ramdisk verify/ramdisk
           echo "Ramdisk verified"
+
+          cmp stock/dtb verify/dtb
           echo "DT Table verified"
 
           sha256sum boot.img > boot.img.sha256
@@ -760,11 +1128,17 @@ jobs:
 
           echo "::warning::Original AVB footer is not preserved"
 
-          echo "Boot image successfully generated"
+          echo "========================================"
+          echo "BOOT IMAGE CREATED SUCCESSFULLY"
+          echo "========================================"
+
+      # ==========================================
+      # Upload boot.img
+      # ==========================================
 
       - name: Upload boot image
         if: env.MAKE_BOOT_IMAGE_IS_OK == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: boot-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: |
@@ -774,14 +1148,22 @@ jobs:
           retention-days: 14
           compression-level: 9
 
+      # ==========================================
+      # Upload diagnostics
+      # ==========================================
+
       - name: Upload diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: diagnostics-${{ env.DEVICE }}-${{ github.run_id }}
+          name: diagnostics-${{ env.DEVICE }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: diagnostics/
           if-no-files-found: warn
           retention-days: 14
+
+      # ==========================================
+      # Summary
+      # ==========================================
 
       - name: Build summary
         if: always()
@@ -792,9 +1174,12 @@ jobs:
               echo "| Parameter | Value |"
               echo "|---|---|"
               echo "| Device | $DEVICE |"
-              echo "| Kernel branch | $KERNEL_SOURCE_BRANCH |"
-              echo "| Architecture | $KERNEL_ARCH |"
-              echo "| KernelSU | $ENABLE_KERNELSU |"
-              echo "| Boot image | $BUILD_BOOT_IMG |"
+              echo "| Kernel version | ${KERNEL_VERSION:-unknown} |"
+              echo "| Kernel branch | ${KERNEL_SOURCE_BRANCH:-unknown} |"
+              echo "| Architecture | ${KERNEL_ARCH:-unknown} |"
+              echo "| KernelSU | ${ENABLE_KERNELSU:-false} |"
+              echo "| Kprobes | ${ADD_KPROBES_CONFIG:-false} |"
+              echo "| Android 11 | ${OLD_ANDROID_SUPPORT:-false} |"
+              echo "| Boot image | ${MAKE_BOOT_IMAGE_IS_OK:-false} |"
               echo "| Status | ${{ job.status }} |"
           } >> "$GITHUB_STEP_SUMMARY"
