@@ -226,13 +226,26 @@ jobs:
 
     - name: Download source boot image
       if: env.BUILD_BOOT_IMG == 'true'
+      shell: bash
       run: |
-        cd $GITHUB_WORKSPACE/kernel_workspace
-        wget -nv -O boot-source.img ${{ env.SOURCE_BOOT_IMAGE }}
-        if [ -f boot-source.img ]; then
-            echo "FORMAT_MKBOOTING=$(echo `tools/unpack_bootimg.py --boot_img=boot-source.img --format mkbootimg`)" >> $GITHUB_ENV
-            echo "HAVE_SOURCE_BOOT_IMAGE=true" >> $GITHUB_ENV
-        fi
+        set -euo pipefail
+
+        cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+        echo "Downloading MIUI V12.5.4.0.RJOMIXM"
+
+        curl -fL \
+            --retry 3 \
+            -o boot-source.img \
+            "$SOURCE_BOOT_IMAGE"
+
+        echo "Checking original boot.img"
+
+        echo "8e7f156aa71a588d9d51ba030c9040f45590d05257541e08bc7dca53559dc557  boot-source.img" | sha256sum -c -
+
+        ls -lh boot-source.img
+
+        echo "HAVE_SOURCE_BOOT_IMAGE=true" >> "$GITHUB_ENV"
 
     - name: Setup KernelSU
       if: env.ENABLE_KERNELSU == 'true'
@@ -437,18 +450,155 @@ jobs:
 
     - name: Make boot image
       if: env.HAVE_SOURCE_BOOT_IMAGE == 'true' && env.CHECK_FILE_IS_OK == 'true'
+      shell: bash
+      working-directory: kernel_workspace
       run: |
-        cd $GITHUB_WORKSPACE/kernel_workspace
-        tools/unpack_bootimg.py --boot_img boot-source.img
-        cp android-kernel/out/arch/${{ env.KERNEL_ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }} out/kernel
-        tools/mkbootimg.py ${{ env.FORMAT_MKBOOTING }} -o boot.img
-        if [ -f boot.img ]; then
-            echo "MAKE_BOOT_IMAGE_IS_OK=true" >> $GITHUB_ENV
-        else
-            echo "Boot image is empty"
+        set -euo pipefail
+
+        if [ "$DEVICE" != "merlin" ]; then
+            echo "::error::Only merlin is supported"
             exit 1
         fi
 
+        echo "======================================"
+        echo "Unpacking original MIUI boot.img"
+        echo "======================================"
+
+        python3 tools/unpack_bootimg.py \
+            --boot_img boot-source.img \
+            --out stock \
+            --format mkbootimg \
+            -0 > args.bin
+
+        mapfile -d '' -t args < args.bin
+
+        img="android-kernel/out/arch/$KERNEL_ARCH/boot/$KERNEL_IMAGE_NAME"
+
+        if [ ! -s "$img" ]; then
+            echo "::error::Kernel image not found"
+            exit 1
+        fi
+
+        echo "======================================"
+        echo "Rebuilding Xiaomi DT Table"
+        echo "======================================"
+
+        python3 - "$img" <<'PY'
+        import struct
+        import sys
+        import zlib
+        from pathlib import Path
+
+        def dtb(image):
+            dec = zlib.decompressobj(31)
+
+            dec.decompress(image)
+
+            data = dec.unused_data
+
+            if not dec.eof:
+                sys.exit("Invalid gzip kernel")
+
+            if len(data) < 40:
+                sys.exit("Appended DTB missing")
+
+            magic, size = struct.unpack_from(
+                ">II",
+                data
+            )
+
+            if magic != 0xd00dfeed:
+                sys.exit("Invalid DTB magic")
+
+            if size != len(data):
+                sys.exit("Unexpected DTB structure")
+
+            return data
+
+        k = Path("stock/kernel")
+        t = Path("stock/dtb")
+
+        table = t.read_bytes()
+
+        if table[:4] != bytes.fromhex("d7b7ab1e"):
+            sys.exit("Invalid DT Table header")
+
+        if table[64:] != dtb(k.read_bytes()):
+            sys.exit("Stock DTB mismatch")
+
+        image = Path(sys.argv[1]).read_bytes()
+
+        data = dtb(image)
+
+        header = bytearray(table[:64])
+
+        struct.pack_into(
+            ">I",
+            header,
+            4,
+            len(data) + 64
+        )
+
+        struct.pack_into(
+            ">I",
+            header,
+            32,
+            len(data)
+        )
+
+        t.write_bytes(header + data)
+
+        k.write_bytes(image)
+
+        print("Stock DTB size:", len(table) - 64)
+        print("Custom DTB size:", len(data))
+        print("DT Table size:", len(header) + len(data))
+        print("DT Table rebuilt successfully")
+        PY
+
+        echo "======================================"
+        echo "Packing new boot.img"
+        echo "======================================"
+
+        python3 tools/mkbootimg.py \
+            "${args[@]}" \
+            -o boot.img
+
+        test -s boot.img
+
+        BOOT_SIZE=$(stat -c%s boot.img)
+
+        if [ "$BOOT_SIZE" -gt 67108864 ]; then
+            echo "::error::Boot image exceeds partition size"
+            exit 1
+        fi
+
+        echo "======================================"
+        echo "Verifying boot.img"
+        echo "======================================"
+
+        python3 tools/unpack_bootimg.py \
+            --boot_img boot.img \
+            --out verify
+
+        cmp "$img" verify/kernel
+        echo "Kernel verified"
+
+        cmp stock/ramdisk verify/ramdisk
+        echo "Ramdisk verified"
+
+        cmp stock/dtb verify/dtb
+        echo "DT Table verified"
+
+        sha256sum boot.img
+
+        ls -lh boot.img
+
+        echo "======================================"
+        echo "BOOT IMAGE CREATED SUCCESSFULLY"
+        echo "======================================"
+
+        echo "MAKE_BOOT_IMAGE_IS_OK=true" >> "$GITHUB_ENV"
     - name: Export kernel name from defconfig
       run: |
         DEFCONFIG_FILE="kernel_workspace/android-kernel/arch/${{ env.KERNEL_ARCH }}/configs/${DEVICE}_defconfig"
@@ -482,5 +632,8 @@ jobs:
       if: env.MAKE_BOOT_IMAGE_IS_OK == 'true'
       uses: actions/upload-artifact@v6
       with:
-        name: boot${{ env.LOCALVERSION }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+        name: boot-${{ matrix.target }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
         path: kernel_workspace/boot.img
+        if-no-files-found: error
+        compression-level: 9
+        retention-days: 14
